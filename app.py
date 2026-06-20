@@ -10,13 +10,15 @@ internet only via Tailscale Funnel, never a raw port-forward.
 from __future__ import annotations
 
 import os
+import traceback
 from typing import Any
 
 import yfinance as yf
 from fastapi import FastAPI, Header, HTTPException, status
 
-app = FastAPI(title="theWatcher yfinance relay", version="0.1.0")
+app = FastAPI(title="theWatcher yfinance relay", version="0.2.0")
 TOKEN = os.environ.get("RELAY_TOKEN", "")
+YF_VERSION = getattr(yf, "__version__", "?")
 
 
 def _auth(token: str) -> None:
@@ -25,7 +27,7 @@ def _auth(token: str) -> None:
 
 
 def _ticker(symbol: str) -> Any:
-    # curl_cffi (Chrome impersonation) helps yfinance even on clean IPs.
+    # curl_cffi (Chrome impersonation) helps yfinance dodge Yahoo's bot checks.
     try:
         from curl_cffi import requests as cffi
 
@@ -34,26 +36,80 @@ def _ticker(symbol: str) -> Any:
         return yf.Ticker(symbol)
 
 
+def _extract_closes(df: Any) -> list[dict]:
+    """Pull [{date, close}] out of a yfinance frame, tolerating MultiIndex cols."""
+    points: list[dict] = []
+    if df is None or getattr(df, "empty", True):
+        return points
+    cols = df.columns
+    close = None
+    if getattr(cols, "nlevels", 1) > 1:
+        for c in cols:
+            if str(c[0]).lower() == "close":
+                close = df[c]
+                break
+    if close is None and "Close" in df.columns:
+        close = df["Close"]
+    if close is None and "Adj Close" in df.columns:
+        close = df["Adj Close"]
+    if close is None:
+        return points
+    for idx, val in close.dropna().items():
+        if val == val:  # not NaN
+            date = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
+            points.append({"date": date, "close": round(float(val), 4)})
+    return points
+
+
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True}
+    return {"ok": True, "yfinance": YF_VERSION}
+
+
+@app.get("/debug")
+def debug(symbol: str = "AAPL", x_relay_token: str = Header(default="")) -> dict:
+    """Surface why yfinance might be returning nothing (version, cffi, traceback)."""
+    _auth(x_relay_token)
+    res: dict = {"yfinance": YF_VERSION}
+    try:
+        import curl_cffi
+
+        res["curl_cffi"] = getattr(curl_cffi, "__version__", True)
+    except Exception as exc:  # noqa: BLE001
+        res["curl_cffi"] = f"unavailable: {exc}"
+    try:
+        df = _ticker(symbol).history(period="1mo", interval="1d", auto_adjust=True)
+        res["history_rows"] = 0 if df is None else int(len(df))
+        res["history_cols"] = [str(c) for c in df.columns][:8] if df is not None else None
+    except Exception:  # noqa: BLE001
+        res["history_error"] = traceback.format_exc()[-1200:]
+    return res
 
 
 @app.get("/daily")
 def daily(symbol: str, x_relay_token: str = Header(default="")) -> dict:
     """Full daily history: {symbol, points:[{date, close}]} (adjusted close)."""
     _auth(x_relay_token)
+    err = None
+    points: list[dict] = []
     try:
         df = _ticker(symbol).history(period="max", interval="1d", auto_adjust=True)
+        points = _extract_closes(df)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"yfinance error: {exc}") from exc
-    points: list[dict] = []
-    if df is not None and not df.empty and "Close" in df.columns:
-        for idx, val in df["Close"].dropna().items():
-            if val == val:  # not NaN
-                date = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
-                points.append({"date": date, "close": round(float(val), 4)})
-    return {"symbol": symbol, "points": points}
+        err = f"history: {exc}"
+    if not points:
+        try:
+            df = yf.download(
+                symbol, period="max", interval="1d",
+                auto_adjust=True, progress=False, threads=False,
+            )
+            points = _extract_closes(df)
+        except Exception as exc:  # noqa: BLE001
+            err = f"{err + ' | ' if err else ''}download: {exc}"
+    out: dict = {"symbol": symbol, "points": points}
+    if not points and err:
+        out["error"] = err
+    return out
 
 
 @app.get("/fundamentals")
@@ -62,10 +118,11 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
     _auth(x_relay_token)
     t = _ticker(symbol)
     info: dict = {}
+    err = None
     try:
         info = t.get_info() or {}
-    except Exception:  # noqa: BLE001
-        info = {}
+    except Exception as exc:  # noqa: BLE001
+        err = f"info: {exc}"
 
     revenue: list[dict] = []
     try:
@@ -75,11 +132,11 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
                 if val is not None and val == val:
                     revenue.append({"period": str(date)[:10], "revenue": float(val)})
             revenue.reverse()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        err = f"{err + ' | ' if err else ''}income_stmt: {exc}"
 
     dy = info.get("dividendYield")
-    return {
+    out: dict = {
         "symbol": symbol,
         "name": info.get("longName") or info.get("shortName"),
         "exchange": info.get("fullExchangeName") or info.get("exchange"),
@@ -94,3 +151,6 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
             "beta": info.get("beta"),
         },
     }
+    if not info and not revenue and err:
+        out["error"] = err
+    return out

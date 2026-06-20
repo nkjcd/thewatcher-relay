@@ -1,4 +1,4 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
-yfinance==0.2.51
-curl_cffi==0.7.4
+yfinance
+curl_cffi
