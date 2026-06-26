@@ -16,7 +16,7 @@ from typing import Any
 import yfinance as yf
 from fastapi import FastAPI, Header, HTTPException, status
 
-app = FastAPI(title="theWatcher yfinance relay", version="0.2.0")
+app = FastAPI(title="theWatcher yfinance relay", version="0.3.0")
 TOKEN = os.environ.get("RELAY_TOKEN", "")
 YF_VERSION = getattr(yf, "__version__", "?")
 
@@ -149,6 +149,14 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
             "week52_high": info.get("fiftyTwoWeekHigh"),
             "week52_low": info.get("fiftyTwoWeekLow"),
             "beta": info.get("beta"),
+        },
+        "short": {
+            "shares_short": info.get("sharesShort"),
+            "short_ratio": info.get("shortRatio"),  # days to cover
+            "short_pct_float": info.get("shortPercentOfFloat"),
+            "short_pct_outstanding": info.get("sharesPercentSharesOut"),
+            "held_pct_inst": info.get("heldPercentInstitutions"),
+            "held_pct_insiders": info.get("heldPercentInsiders"),
         },
     }
     if not info and not revenue and err:
