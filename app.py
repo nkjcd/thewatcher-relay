@@ -70,6 +70,19 @@ def _epoch_to_iso(v: Any) -> str | None:
         return None
 
 
+def _div_yield_pct(info: dict) -> float | None:
+    """Dividend yield as a PERCENT, robust across yfinance versions. Prefer
+    dividendRate / price (unambiguous); fall back to dividendYield (modern
+    yfinance already returns it in percent — the old `*100 if <1` heuristic
+    100x'd genuine sub-1% yields)."""
+    rate = info.get("dividendRate") or info.get("trailingAnnualDividendRate")
+    price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+    if isinstance(rate, (int, float)) and isinstance(price, (int, float)) and price:
+        return round(rate / price * 100, 4)
+    dy = info.get("dividendYield")
+    return round(float(dy), 4) if isinstance(dy, (int, float)) else None
+
+
 def _dividends_block(t: Any, info: dict) -> dict:
     """Yield/payout/ex-date + a short ex-div history from yfinance."""
     history: list[dict] = []
@@ -82,10 +95,9 @@ def _dividends_block(t: Any, info: dict) -> dict:
                     history.append({"date": date, "amount": round(float(val), 6)})
     except Exception:  # noqa: BLE001
         pass
-    dy = info.get("dividendYield")
     pr = info.get("payoutRatio")
     return {
-        "yield": (dy * 100 if isinstance(dy, (int, float)) and dy < 1 else dy),
+        "yield": _div_yield_pct(info),
         "rate": info.get("dividendRate"),
         "trailing_rate": info.get("trailingAnnualDividendRate"),
         "payout_ratio": (pr * 100 if isinstance(pr, (int, float)) and pr < 1 else pr),
@@ -196,7 +208,6 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
     except Exception as exc:  # noqa: BLE001
         err = f"{err + ' | ' if err else ''}income_stmt: {exc}"
 
-    dy = info.get("dividendYield")
     out: dict = {
         "symbol": symbol,
         "name": info.get("longName") or info.get("shortName"),
@@ -206,7 +217,7 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
         "fundamentals": {
             "market_cap": info.get("marketCap"),
             "pe": info.get("trailingPE"),
-            "dividend_yield": (dy * 100 if isinstance(dy, (int, float)) and dy < 1 else dy),
+            "dividend_yield": _div_yield_pct(info),
             "week52_high": info.get("fiftyTwoWeekHigh"),
             "week52_low": info.get("fiftyTwoWeekLow"),
             "beta": info.get("beta"),
