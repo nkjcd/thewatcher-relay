@@ -9,6 +9,7 @@ internet only via Tailscale Funnel, never a raw port-forward.
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
 import traceback
 from typing import Any
@@ -16,7 +17,7 @@ from typing import Any
 import yfinance as yf
 from fastapi import FastAPI, Header, HTTPException, status
 
-app = FastAPI(title="theWatcher yfinance relay", version="0.3.0")
+app = FastAPI(title="theWatcher yfinance relay", version="0.4.0")
 TOKEN = os.environ.get("RELAY_TOKEN", "")
 YF_VERSION = getattr(yf, "__version__", "?")
 
@@ -59,6 +60,66 @@ def _extract_closes(df: Any) -> list[dict]:
             date = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
             points.append({"date": date, "close": round(float(val), 4)})
     return points
+
+
+def _epoch_to_iso(v: Any) -> str | None:
+    """yfinance dates in .info are UNIX epoch seconds; normalize to YYYY-MM-DD."""
+    try:
+        return dt.datetime.utcfromtimestamp(int(v)).date().isoformat()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _dividends_block(t: Any, info: dict) -> dict:
+    """Yield/payout/ex-date + a short ex-div history from yfinance."""
+    history: list[dict] = []
+    try:
+        s = t.dividends  # pandas Series indexed by date -> amount
+        if s is not None and not getattr(s, "empty", True):
+            for idx, val in s.tail(40).items():
+                if val == val:  # not NaN
+                    date = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
+                    history.append({"date": date, "amount": round(float(val), 6)})
+    except Exception:  # noqa: BLE001
+        pass
+    dy = info.get("dividendYield")
+    pr = info.get("payoutRatio")
+    return {
+        "yield": (dy * 100 if isinstance(dy, (int, float)) and dy < 1 else dy),
+        "rate": info.get("dividendRate"),
+        "trailing_rate": info.get("trailingAnnualDividendRate"),
+        "payout_ratio": (pr * 100 if isinstance(pr, (int, float)) and pr < 1 else pr),
+        "ex_date": _epoch_to_iso(info.get("exDividendDate")),
+        "pay_date": _epoch_to_iso(info.get("lastDividendDate")),
+        "five_year_avg_yield": info.get("fiveYearAvgDividendYield"),
+        "history": history,
+    }
+
+
+def _earnings_block(t: Any) -> dict:
+    """Upcoming earnings date(s) from the calendar, falling back to get_earnings_dates()."""
+    next_dates: list[str] = []
+    try:
+        cal = t.calendar or {}
+        ed = cal.get("Earnings Date") if isinstance(cal, dict) else None
+        if isinstance(ed, list):
+            next_dates = [str(d)[:10] for d in ed]
+        elif ed is not None:
+            next_dates = [str(ed)[:10]]
+    except Exception:  # noqa: BLE001
+        pass
+    if not next_dates:
+        try:
+            edf = t.get_earnings_dates(limit=8)
+            if edf is not None and not getattr(edf, "empty", True):
+                tz = getattr(edf.index, "tz", None)
+                now = dt.datetime.now(tz=tz) if tz else dt.datetime.now()
+                future = [i for i in edf.index if i >= now]
+                picked = future[:3] or list(edf.index)[:3]
+                next_dates = [d.date().isoformat() for d in picked]
+        except Exception:  # noqa: BLE001
+            pass
+    return {"next_date": next_dates[0] if next_dates else None, "next_dates": next_dates}
 
 
 @app.get("/health")
@@ -158,6 +219,8 @@ def fundamentals(symbol: str, x_relay_token: str = Header(default="")) -> dict:
             "held_pct_inst": info.get("heldPercentInstitutions"),
             "held_pct_insiders": info.get("heldPercentInsiders"),
         },
+        "dividends": _dividends_block(t, info),
+        "earnings": _earnings_block(t),
     }
     if not info and not revenue and err:
         out["error"] = err
