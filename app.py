@@ -100,7 +100,7 @@ def _dividends_block(t: Any, info: dict) -> dict:
         "yield": _div_yield_pct(info),
         "rate": info.get("dividendRate"),
         "trailing_rate": info.get("trailingAnnualDividendRate"),
-        "payout_ratio": (pr * 100 if isinstance(pr, (int, float)) and pr < 1 else pr),
+        "payout_ratio": (round(pr * 100, 2) if isinstance(pr, (int, float)) else None),
         "ex_date": _epoch_to_iso(info.get("exDividendDate")),
         "pay_date": _epoch_to_iso(info.get("lastDividendDate")),
         "five_year_avg_yield": info.get("fiveYearAvgDividendYield"),
